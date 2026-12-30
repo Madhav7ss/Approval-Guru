@@ -1,4 +1,4 @@
-"""Track Your Proposal -> Advanced Search. The CAPTCHA is always typed by the user."""
+"""Track Your Proposal -> Advanced Search."""
 import asyncio
 import logging
 import re
@@ -8,7 +8,7 @@ from playwright.async_api import Page
 from app.core.config import get_settings
 from app.core.exceptions import CaptchaTimeoutError, PortalStructureError
 from app.schemas.scraping import SearchFilters
-from app.services.portal_browser_service import PortalBrowser, settle
+from app.services.portal_browser_service import LOADERS, PortalBrowser, settle
 
 log = logging.getLogger(__name__)
 
@@ -84,9 +84,9 @@ async def click_search_button(page):
     print("Search button clicked successfully.")
 
 async def enter_captcha(page, captcha_value: str):
-    """Remove whitespace and enter CAPTCHA into the input."""
+    """Keep only letters and numbers, then enter CAPTCHA."""
 
-    cleaned_value = re.sub(r"\s+", "", captcha_value)
+    cleaned_value = re.sub(r"[^a-zA-Z0-9]", "", captcha_value)
 
     captcha_input = page.locator(
         'input[formcontrolname="typedCatcha"]'
@@ -98,19 +98,24 @@ async def enter_captcha(page, captcha_value: str):
 
     return cleaned_value
 
+async def _loader_visible(page: Page) -> bool:
+    loaders = page.locator(LOADERS)
+    for i in range(await loaders.count()):
+        if await loaders.nth(i).is_visible():
+            return True
+    return False
+
 
 async def wait_for_results(page: Page, resume: asyncio.Event | None = None) -> bool:
-    """Wait while the user types the CAPTCHA and clicks Search.
+    """Wait until search results load or the portal reports no results.
 
-    Returns False if the portal reports no results. If `resume` is given, also wait for it
-    (set by POST /continue).
+    If `resume` is given, also wait for it (set by POST /continue).
     """
-    log.info("WAITING FOR CAPTCHA: type it in the browser window and click Search")
-    await control(page, "typedCatcha").scroll_into_view_if_needed()
-    await control(page, "typedCatcha").focus()
+    log.info("Waiting for search results")
     timeout = get_settings().captcha_timeout_seconds
     results = page.locator(f"{RESULTS_TABLE} tbody tr").first
     empty = page.get_by_text("No result found")
+    empty_hits = 0
     try:
         async with asyncio.timeout(timeout):
             while True:
@@ -118,8 +123,14 @@ async def wait_for_results(page: Page, resume: asyncio.Event | None = None) -> b
                     if await results.is_visible():
                         log.info("Search results loaded")
                         return True
-                    if await empty.is_visible():
-                        return False
+                    if await _loader_visible(page):
+                        empty_hits = 0
+                    elif await empty.is_visible():
+                        empty_hits += 1
+                        if empty_hits >= 3:
+                            return False
+                    else:
+                        empty_hits = 0
                 await page.wait_for_timeout(1000)
     except TimeoutError as exc:
         raise CaptchaTimeoutError(f"No search results after {timeout} seconds") from exc
