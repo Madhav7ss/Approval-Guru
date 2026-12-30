@@ -1,0 +1,17 @@
+fastapi
+uvicorn[standard]
+pydantic>=2
+pydantic-settings
+python-dotenv
+sqlalchemy[asyncio]>=2
+asyncpg
+alembic
+playwright
+pymupdf
+pytesseract
+pillow
+httpx
+beautifulsoup4
+pytest
+pytest-asyncio
+aiosqlite

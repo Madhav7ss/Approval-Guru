@@ -1,0 +1,28 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Scrape: search",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/scripts/scrape.py",
+      "args": ["search", "--sector", "INFRA-2", "--year", "2026", "--proposal-status", "ACCEPTED", "--max", "1"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Scrape: one proposal",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/scripts/scrape.py",
+      "args": [
+        "proposal",
+        "https://parivesh.nic.in/newupgrade/#/trackYourProposal/proposal-details?proposalId=SIA%2FTN%2FINFRA2%2F593645%2F2026&proposal=1243545537"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
