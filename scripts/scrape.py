@@ -38,12 +38,12 @@ async def export() -> None:
             .order_by(Proposal.id, ExtractedContact.normalised_value))).unique().all()
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["proposal_number", "company", "contact_type", "contact", "category",
+        writer.writerow(["proposal_number", "single_window_number", "company", "contact_type", "contact", "category",
                          "confidence", "person", "designation", "document", "page", "reason", "evidence"])
         for proposal, c in rows:
             a = c.association
             writer.writerow([csv_safe(v) for v in (
-                proposal.proposal_number, proposal.organisation_name, c.contact_type,
+                proposal.proposal_number, proposal.single_window_number, proposal.organisation_name, c.contact_type,
                 c.normalised_value, a.association_category, a.confidence_level,
                 a.associated_person_name, a.associated_designation, c.document.document_name,
                 c.page_number, a.evidence_description, a.evidence_text)])

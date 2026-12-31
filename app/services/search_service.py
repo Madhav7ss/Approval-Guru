@@ -8,7 +8,10 @@ from playwright.async_api import Page
 from app.core.config import get_settings
 from app.core.exceptions import CaptchaTimeoutError, PortalStructureError
 from app.schemas.scraping import SearchFilters
+from app.services.image_ocr_service import image_to_text
 from app.services.portal_browser_service import LOADERS, PortalBrowser, settle
+from app.utils.image_files import save_data_uri
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +107,47 @@ async def _loader_visible(page: Page) -> bool:
         if await loaders.nth(i).is_visible():
             return True
     return False
+
+async def handle_captcha(page) -> bool:
+    """Capture CAPTCHA, and retry after refresh."""
+
+    captcha_error = page.get_by_text(
+        "CAPTCHA does not match, please try again.",
+        exact=True
+    )
+
+    while True:
+        # Get the latest CAPTCHA image
+        captcha_src = await get_image_src(page)
+        captcha_path = save_data_uri(
+                captcha_src,
+                "data/images",
+                "captcha"
+        )
+        captcha = await image_to_text(captcha_path)  # prints the CAPTCHA image src
+        print("CAPTCHA text:", captcha)
+
+        await enter_captcha(page, captcha)
+
+        await click_search_button(page)
+
+        try:
+            await captcha_error.wait_for(
+                state="visible",
+                timeout=5000
+            )
+
+            print("CAPTCHA validation failed. Refreshing...")
+
+            await page.locator(".captcha-refresh").click()
+            await page.wait_for_timeout(500)
+
+            continue
+
+        except PlaywrightTimeoutError:
+            print("CAPTCHA error not detected.")
+            return True
+        
 
 
 async def wait_for_results(page: Page, resume: asyncio.Event | None = None) -> bool:

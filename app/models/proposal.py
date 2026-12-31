@@ -12,6 +12,7 @@ class Proposal(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     portal_proposal_id: Mapped[str] = mapped_column(String(40), unique=True)
     proposal_number: Mapped[str | None] = mapped_column(String(120), unique=True)
+    single_window_number: Mapped[str | None] = mapped_column(String(120), index=True)
     project_name: Mapped[str | None] = mapped_column(Text)
     organisation_name: Mapped[str | None] = mapped_column(String(500), index=True)
     state: Mapped[str | None] = mapped_column(String(100), index=True)

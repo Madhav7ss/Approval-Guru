@@ -19,6 +19,8 @@ def test_result_row():
 
 def test_caf_keeps_company_and_applicant_apart():
     data = parse_caf_rows([
+        row("Project Name:", "Unit expansion", "Single Window Number:", "SW/301579/2026"),
+        row("Proposal Number:", "SIA/TN/INFRA2/599498/2026"),
         {"heading": "Details of Project"}, row("1.1. Name of the Project", "Unit expansion"),
         {"heading": "Details of the Company/Organization/User Agency making application"},
         row("Name of the Company/ Organization/User agency", "acme ltd"),
@@ -32,6 +34,8 @@ def test_caf_keeps_company_and_applicant_apart():
     assert data.organisation["mobile_number"] == "xxxxxx1111"
     assert (data.applicant["applicant_name"], data.applicant["mobile_number"]) == ("Mr. A B", "xxxxxx2222")
     assert data.proposal["district"] == "KANCHIPURAM"
+    assert data.proposal["single_window_number"] == "SW/301579/2026"
+    assert data.proposal["proposal_number"] == "SIA/TN/INFRA2/599498/2026"
 
 
 def test_document_entry():

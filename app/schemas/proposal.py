@@ -10,6 +10,7 @@ class ProposalOut(BaseModel):
     id: int
     portal_proposal_id: str
     proposal_number: str | None
+    single_window_number: str | None
     project_name: str | None
     organisation_name: str | None
     state: str | None

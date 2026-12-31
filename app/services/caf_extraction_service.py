@@ -66,6 +66,7 @@ def parse_caf_rows(items: list[dict]) -> CafData:
     name_key = next((k for k in organisation if k.startswith("name of the company")), "")
     proposal.update(
         proposal_number=header.get("proposal no") or header.get("proposal number"),
+        single_window_number=header.get("single window number") or header.get("single window no"),
         project_name=header.get("name of the project") or header.get("project name"),
         sector=header.get("sector"),
         state=header.get("state") or organisation.get("state"),

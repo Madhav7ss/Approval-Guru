@@ -142,16 +142,7 @@ async def run_search_job(job_id: int, request: StartScrapingRequest,
         async with PortalBrowser(headless=False) as browser:  # the user must see the CAPTCHA
             page = await search_service.open_advanced_search(browser)
             await search_service.apply_filters(page, request.filters)
-            captcha_src = await search_service.get_image_src(page)
-            captcha_path = save_data_uri(
-                captcha_src,
-                "data/images",
-                "captcha"
-            )
-            captcha = await image_to_text(captcha_path)  # prints the CAPTCHA image src
-            print("CAPTCHA text:", captcha)
-            await search_service.enter_captcha(page, captcha)
-            await search_service.click_search_button(page)
+            await search_service.handle_captcha(page)
             if not await search_service.wait_for_results(page, resume):
                 await _update_job(sessions, job_id, job_status="completed",
                                   completed_at=datetime.now(UTC))
