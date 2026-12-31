@@ -1,7 +1,10 @@
-from sqlalchemy import ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Double, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
+
+JSONB_COMPAT = JSON().with_variant(JSONB(), "postgresql")
 
 
 class ExtractedContact(Base):
@@ -19,7 +22,14 @@ class ExtractedContact(Base):
     char_start: Mapped[int]
     char_end: Mapped[int]
     surrounding_text: Mapped[str] = mapped_column(Text)
-    extraction_method: Mapped[str] = mapped_column(String(10))  # text | table | ocr
+    extraction_method: Mapped[str] = mapped_column(String(20))  # text | table | ocr | llm_text | llm_vision
+
+    # Phase 9 separate reading & evidence fields
+    initial_reading_value: Mapped[str | None] = mapped_column(String(60))
+    high_dpi_reading_value: Mapped[str | None] = mapped_column(String(60))
+    readings_agree: Mapped[bool | None] = mapped_column(Boolean)
+    document_sub_section: Mapped[str | None] = mapped_column(String(200))
+    evidence_verified: Mapped[bool | None] = mapped_column(Boolean)
 
     association = relationship("ContactAssociation", uselist=False, cascade="all, delete-orphan",
                                lazy="joined")
@@ -41,3 +51,24 @@ class ContactAssociation(Base):
     evidence_description: Mapped[str] = mapped_column(Text)
     evidence_text: Mapped[str] = mapped_column(Text)
     verification_status: Mapped[str] = mapped_column(String(30), default="unverified")
+
+    # Phase 9 validity gate & LLM audit fields (legacy rows default safely to needs_review)
+    validity_status: Mapped[str] = mapped_column(
+        String(30), index=True, default="needs_review", server_default="needs_review"
+    )
+    matched_identity_name: Mapped[str | None] = mapped_column(String(300))
+    document_sub_section: Mapped[str | None] = mapped_column(String(200))
+    is_document_sealed: Mapped[bool] = mapped_column(
+        Boolean, index=True, default=False, server_default="false"
+    )
+    seal_page_number: Mapped[int | None] = mapped_column(Integer)
+    relation_to_proposal: Mapped[str | None] = mapped_column(String(40), index=True)
+    co_applicant_confirmed: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
+    name_match_score: Mapped[float | None] = mapped_column(Double)
+    org_match_score: Mapped[float | None] = mapped_column(Double)
+    decision_reasons: Mapped[list[str] | None] = mapped_column(JSONB_COMPAT)
+    decision_notes: Mapped[list[str] | None] = mapped_column(JSONB_COMPAT)
+    llm_model: Mapped[str | None] = mapped_column(String(80))
+    llm_reasoning: Mapped[str | None] = mapped_column(Text)

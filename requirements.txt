@@ -12,6 +12,7 @@ pytesseract
 pillow
 httpx
 beautifulsoup4
+openai==3.77.0
 pytest
 pytest-asyncio
 aiosqlite

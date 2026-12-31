@@ -8,7 +8,6 @@ from dataclasses import dataclass
 
 from app.services.contact_extraction_service import FoundContact
 from app.utils.text_processing import HONORIFICS, company_tokens, name_tokens
-from app.utils.validators import matches_masked
 
 APPLICANT = "Applicant Contact"
 COMPANY = "Company Contact"
@@ -38,13 +37,13 @@ DESIGNATION_RE = re.compile(r"\b(managing director|director|proprietor|partner|c
 
 @dataclass
 class CafIdentity:
+    """Non-phone CAF identity fields used for association (no CAF mobile matching)."""
+
     applicant_name: str | None = None
     designation: str | None = None
     applicant_email: str | None = None
-    applicant_mobile_masked: str | None = None
     company_name: str | None = None
     company_email: str | None = None
-    company_mobile_masked: str | None = None
 
 
 @dataclass
@@ -132,11 +131,6 @@ def associate(contact: FoundContact, caf: CafIdentity) -> Association:
             return Association(COMPANY, "High", "Email is identical to the company email on the CAF.",
                                evidence, organisation=caf.company_name, verification="matches_caf")
 
-    masked_applicant = (contact.contact_type == "mobile"
-                        and matches_masked(contact.normalised, caf.applicant_mobile_masked))
-    masked_company = (contact.contact_type == "mobile"
-                      and matches_masked(contact.normalised, caf.company_mobile_masked))
-
     # 2. The table itself has a NAME column for this row.
     if contact.row_name:
         applicant = _applicant_pattern(caf.applicant_name)
@@ -153,16 +147,10 @@ def associate(contact: FoundContact, caf: CafIdentity) -> Association:
 
     # 3. A name or role printed just before the contact.
     if nearest and nearest.kind == "applicant":
-        level = "High" if lines_away <= NEAR_LINES or masked_applicant else "Medium"
-        note = " The last digits also match the masked CAF mobile." if masked_applicant else ""
-        return Association(APPLICANT, level, "The CAF applicant is named next to this contact." + note,
+        level = "High" if lines_away <= NEAR_LINES else "Medium"
+        return Association(APPLICANT, level, "The CAF applicant is named next to this contact.",
                            evidence, caf.applicant_name, caf.designation, caf.company_name,
-                           "matches_caf" if masked_applicant else "name_matched")
-
-    if masked_applicant and not nearest:
-        return Association(APPLICANT, "Medium", "The last digits match the masked applicant mobile on the "
-                           "CAF. No name is printed nearby, and a few digits can coincide.", evidence,
-                           caf.applicant_name, caf.designation, caf.company_name, "partial_caf_match")
+                           "name_matched")
 
     if consultant:
         person = nearest.name if nearest and nearest.kind == "person" else None
@@ -183,9 +171,6 @@ def associate(contact: FoundContact, caf: CafIdentity) -> Association:
                            designation.group().title() if designation else None)
 
     # 4. No person or role: company evidence only.
-    if masked_company:
-        return Association(COMPANY, "Medium", "The last digits match the masked company mobile on the CAF.",
-                           evidence, organisation=caf.company_name, verification="partial_caf_match")
     tokens = company_tokens(caf.company_name or "")
     if contact.contact_type == "email" and tokens:
         domain = contact.normalised.split("@")[1]

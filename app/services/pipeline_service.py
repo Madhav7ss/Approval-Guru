@@ -2,7 +2,7 @@
 import asyncio
 import logging
 from datetime import UTC, datetime
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from playwright.async_api import Page
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -14,7 +14,8 @@ from app.models import ScrapingJob
 from app.repositories import (applicant_repository, contact_repository, document_repository,
                               proposal_repository)
 from app.schemas.scraping import StartScrapingRequest
-from app.services import (caf_extraction_service, part_b_extraction_service, pdf_preview_service,
+from app.services import (caf_extraction_service, export_service, offline_analysis_service,
+                          part_b_extraction_service, pdf_preview_service,
                           proposal_service, search_service)
 from app.services.contact_association_service import CafIdentity, associate
 from app.services.contact_extraction_service import extract_contacts
@@ -40,8 +41,13 @@ def portal_id_from_url(url: str) -> str:
 
 def identity_from(caf: caf_extraction_service.CafData) -> CafIdentity:
     a, o = caf.applicant, caf.organisation
-    return CafIdentity(a["applicant_name"], a["designation"], a["email"], a["mobile_number"],
-                       o["organisation_name"], o["email"], o["mobile_number"])
+    return CafIdentity(
+        a.get("applicant_name"),
+        a.get("designation"),
+        a.get("email"),
+        o.get("organisation_name"),
+        o.get("email"),
+    )
 
 
 async def process_proposal(browser: PortalBrowser, page: Page, sessions: Sessions,
@@ -63,33 +69,44 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
         await applicant_repository.upsert(session, proposal.id, caf.applicant)
         proposal_id = proposal.id
 
+    settings = get_settings()
+    use_llm = settings.extraction_mode in {"llm", "hybrid"}
     identity = identity_from(caf)
-    folder = get_settings().data_dir / "documents" / portal_id
+    folder = settings.data_dir / "documents" / portal_id
     failures = 0
-    for entry in await part_b_extraction_service.discover_documents(page):
+
+    all_entries = await part_b_extraction_service.discover_documents(page)
+
+    async def _download_and_save_entry(entry) -> str:
+        nonlocal failures
         async with sessions() as session, session.begin():
             document = await document_repository.get_or_create(
                 session, proposal_id, entry.section, entry.document_name, entry.file_name)
             document.document_type, document.description = entry.document_type, entry.description
             if document.extraction_status == "extracted":
-                continue
+                return "already_extracted"
             document_id = document.id
             if entry.document_type != "pdf":
                 document.extraction_status = "skipped_not_pdf"
-                continue
+                return "skipped_not_pdf"
 
-        status, error, pages, source_url, path = "extracted", None, None, None, None
+        status, error, pages, source_url, path = (
+            ("downloaded" if use_llm else "extracted"), None, None, None, None
+        )
         contacts = []
         try:
             path, source_url = await pdf_preview_service.process_document_preview(
                 page, entry, folder / str(document_id))
-            text = await asyncio.to_thread(extract_pdf, path)
-            pages = text.page_count
-            contacts = [(c, associate(c, identity)) for c in extract_contacts(text.pages)]
-            if text.pages_needing_ocr:
-                status = "needs_ocr"
-                error = f"{text.pages_needing_ocr} scanned page(s) not read (check Tesseract)"
-            log.info("Document %s: %s pages, %s contacts", document_id, pages, len(contacts))
+            if not use_llm:
+                text = await asyncio.to_thread(extract_pdf, path)
+                pages = text.page_count
+                contacts = [(c, associate(c, identity)) for c in extract_contacts(text.pages)]
+                if text.pages_needing_ocr:
+                    status = "needs_ocr"
+                    error = f"{text.pages_needing_ocr} scanned page(s) not read (check Tesseract)"
+                log.info("Document %s: %s pages, %s contacts", document_id, pages, len(contacts))
+            else:
+                log.info("Document %s downloaded for LLM analysis", document_id)
         except DocumentRetrievalError as exc:
             status, error = "retrieval_failed", str(exc)
         except Exception as exc:
@@ -104,8 +121,78 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
             document.page_count = pages
             document.preview_url = document.document_url = source_url
             document.file_path = str(path) if path else None
-            await contact_repository.replace_for_document(session, proposal_id, document.id, contacts)
-        await page.wait_for_timeout(int(get_settings().request_delay_seconds * 1000))
+            if not use_llm:
+                await contact_repository.replace_for_document(
+                    session, proposal_id, document.id, contacts
+                )
+        await page.wait_for_timeout(int(settings.request_delay_seconds * 1000))
+        return status
+
+    if use_llm:
+        priority_entries = [
+            e for e in all_entries
+            if e.document_type == "pdf"
+            and offline_analysis_service.is_priority_contact_letter(
+                e.document_name, e.file_name, e.description
+            )
+        ]
+        other_entries = [e for e in all_entries if e not in priority_entries]
+
+        # Step 1: Check Undertaking / Covering Letter FIRST before downloading any other PDF.
+        if priority_entries:
+            log.info("Checking %s priority letter(s) first (Undertaking / Covering Letter)",
+                     len(priority_entries))
+            for entry in priority_entries:
+                await _download_and_save_entry(entry)
+            priority_report = await offline_analysis_service.analyze_proposal(
+                sessions, proposal_id, settings=settings, only_priority_letters=True
+            )
+            if (
+                settings.stop_when_mobile_and_email_found
+                and await offline_analysis_service.has_verified_mobile_and_email(
+                    sessions, proposal_id
+                )
+            ):
+                log.info(
+                    "Proposal %s: valid mobile & email found in priority letter(s); "
+                    "skipping %s remaining document(s)",
+                    proposal_id, len(other_entries),
+                )
+                async with sessions() as session, session.begin():
+                    docs = await document_repository.list_for_proposal(session, proposal_id)
+                    for doc in docs:
+                        if doc.extraction_status == "downloaded" and doc.llm_extraction_status == "analyzed":
+                            doc.extraction_status = "extracted"
+                    proposal = await proposal_repository.find(session, portal_id)
+                    if proposal is not None:
+                        proposal.processing_status = "completed"
+                return proposal_id
+            if priority_report.processing_status == "budget_exceeded":
+                return proposal_id
+
+        # Step 2: Only if valid mobile + email were NOT both found, download & analyze remaining docs.
+        for entry in other_entries:
+            await _download_and_save_entry(entry)
+
+        report = await offline_analysis_service.analyze_proposal(
+            sessions, proposal_id, settings=settings
+        )
+        if report.processing_status == "budget_exceeded":
+            return proposal_id
+        async with sessions() as session, session.begin():
+            docs = await document_repository.list_for_proposal(session, proposal_id)
+            for doc in docs:
+                if doc.extraction_status == "downloaded" and doc.llm_extraction_status == "analyzed":
+                    doc.extraction_status = "extracted"
+            proposal = await proposal_repository.find(session, portal_id)
+            if proposal is not None and not failures and report.processing_status == "completed":
+                proposal.processing_status = "completed"
+            elif proposal is not None and failures:
+                proposal.processing_status = "completed_with_errors"
+        return proposal_id
+
+    for entry in all_entries:
+        await _download_and_save_entry(entry)
 
     async with sessions() as session, session.begin():
         proposal = await proposal_repository.find(session, portal_id)
@@ -149,20 +236,27 @@ async def run_search_job(job_id: int, request: StartScrapingRequest,
                 log.info("The search returned no results")
                 return
             total = await proposal_service.total_results(page)
-            target = min(total, request.max_proposals) if request.max_proposals else total
-            await _update_job(sessions, job_id, job_status="running", total_proposals=target)
-            log.info("%s results, processing %s", total, target)
-            if target > 10:
+            if total > 10:
                 await proposal_service.set_page_size(page)
 
-            seen: set[str] = set()
-            async for listed, link in proposal_service.iter_result_rows(page):
+            # Collect the full proposal list first before opening individual proposals.
+            all_rows = await proposal_service.collect_result_list(page)
+            current_page_index = max((r.get("_page_index", 0) for r in all_rows), default=0)
+            target = (
+                min(len(all_rows), request.max_proposals)
+                if request.max_proposals
+                else len(all_rows)
+            )
+            selected = all_rows[:target]
+            await _update_job(sessions, job_id, job_status="running", total_proposals=target)
+            log.info("%s total result(s) listed (%s unique collected), processing %s",
+                     total, len(all_rows), target)
+
+            for raw_item in selected:
+                page_index = int(raw_item.get("_page_index", 0))
+                href = raw_item.get("_href")
+                listed = {k: v for k, v in raw_item.items() if not k.startswith("_")}
                 number = listed["proposal_number"]
-                if processed + failed >= target:
-                    break
-                if number in seen:
-                    continue
-                seen.add(number)
                 async with sessions() as session:
                     existing = await proposal_repository.find(session, number=number)
                 if existing and existing.processing_status == "completed" and not request.refresh:
@@ -170,9 +264,17 @@ async def run_search_job(job_id: int, request: StartScrapingRequest,
                 else:
                     detail = None
                     try:
-                        async with page.context.expect_page() as popup:
-                            await link.click()  # the portal opens the proposal in a new tab
-                        detail = await popup.value
+                        if href:
+                            detail = await page.context.new_page()
+                            await browser.goto(detail, urljoin(page.url, href))
+                        else:
+                            if current_page_index != page_index:
+                                await proposal_service.go_to_page(page, page_index)
+                                current_page_index = page_index
+                            link = await proposal_service.find_row_link(page, number)
+                            async with page.context.expect_page() as popup:
+                                await link.click()  # the portal opens the proposal in a new tab
+                            detail = await popup.value
                         await process_proposal(browser, detail, sessions, listed)
                         processed += 1
                     except Exception as exc:
@@ -188,6 +290,12 @@ async def run_search_job(job_id: int, request: StartScrapingRequest,
                     await page.wait_for_timeout(int(get_settings().request_delay_seconds * 1000))
                 await _update_job(sessions, job_id, processed_proposals=processed,
                                   failed_proposals=failed)
+        try:
+            total_csv, valid_csv = await export_service.export_csvs(sessions=sessions)
+            log.info("CSV export complete: %s total row(s), %s valid row(s)",
+                     total_csv, valid_csv)
+        except Exception:
+            log.exception("CSV export failed after job %s completed", job_id)
         await _update_job(sessions, job_id, job_status="completed", completed_at=datetime.now(UTC))
     except asyncio.CancelledError:
         await _update_job(sessions, job_id, job_status="cancelled", completed_at=datetime.now(UTC))

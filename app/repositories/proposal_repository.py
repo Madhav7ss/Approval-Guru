@@ -53,3 +53,46 @@ async def get_full(session: AsyncSession, proposal_id: int) -> Proposal | None:
     return await session.get(Proposal, proposal_id, options=[
         selectinload(Proposal.applicant), selectinload(Proposal.organisation),
         selectinload(Proposal.documents)])
+
+
+async def save_identity_profile(
+    session: AsyncSession,
+    proposal_id: int,
+    *,
+    profile: dict,
+    profile_hash: str,
+    allowlisted_text: str | None = None,
+) -> None:
+    """Persist allowlisted non-phone ProposalIdentityProfile JSON and its SHA-256 hash."""
+    proposal = await session.get(Proposal, proposal_id)
+    if proposal is None:
+        raise ValueError(f"Proposal {proposal_id} not found")
+    proposal.identity_profile = profile
+    proposal.identity_profile_hash = profile_hash
+    if allowlisted_text is not None:
+        proposal.raw_caf_text = allowlisted_text
+    await session.flush()
+
+
+async def get_identity_profile(
+    session: AsyncSession, proposal_id: int
+) -> tuple[dict | None, str | None]:
+    proposal = await session.get(Proposal, proposal_id)
+    if proposal is None:
+        return None, None
+    return proposal.identity_profile, proposal.identity_profile_hash
+
+
+async def set_processing_status(
+    session: AsyncSession,
+    proposal_id: int,
+    status: str,
+    *,
+    error_message: str | None = None,
+) -> None:
+    proposal = await session.get(Proposal, proposal_id)
+    if proposal is None:
+        raise ValueError(f"Proposal {proposal_id} not found")
+    proposal.processing_status = status
+    proposal.error_message = error_message
+    await session.flush()

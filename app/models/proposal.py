@@ -1,9 +1,12 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, Text, func
+from sqlalchemy import DateTime, JSON, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
+
+JSONB_COMPAT = JSON().with_variant(JSONB(), "postgresql")
 
 
 class Proposal(Base):
@@ -24,6 +27,9 @@ class Proposal(Base):
     detail_url: Mapped[str | None] = mapped_column(Text)
     processing_status: Mapped[str] = mapped_column(String(30), default="pending")
     error_message: Mapped[str | None] = mapped_column(Text)
+    identity_profile: Mapped[dict | None] = mapped_column(JSONB_COMPAT)
+    identity_profile_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    raw_caf_text: Mapped[str | None] = mapped_column(Text)  # allowlisted non-phone CAF text only
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
@@ -31,3 +37,4 @@ class Proposal(Base):
     applicant = relationship("Applicant", uselist=False, cascade="all, delete-orphan")
     organisation = relationship("Organisation", uselist=False, cascade="all, delete-orphan")
     documents = relationship("ProposalDocument", cascade="all, delete-orphan")
+    usage_logs = relationship("LLMUsageLog", cascade="all, delete-orphan")

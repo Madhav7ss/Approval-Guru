@@ -55,11 +55,3 @@ def normalise_email(raw: str) -> str | None:
     if ".." in value or value.endswith((".png", ".jpg", ".pdf")):
         return None
     return value if EMAIL_RE.fullmatch(value) else None
-
-
-def matches_masked(number: str, masked: str | None) -> bool:
-    """True if a full number agrees with the visible digits of a masked one (xxxxxx6498)."""
-    if not masked:
-        return False
-    visible = re.search(r"\d{4,}$", masked.strip())
-    return bool(visible) and re.sub(r"\D", "", number).endswith(visible.group())

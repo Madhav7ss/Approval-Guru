@@ -2,7 +2,7 @@ import pytest
 
 from app.services.contact_extraction_service import extract_contacts, find_in_text
 from app.services.pdf_extraction_service import PageText
-from app.utils.validators import matches_masked, normalise_mobile
+from app.utils.validators import normalise_email, normalise_mobile
 
 
 @pytest.mark.parametrize("raw", ["9812345670", "+91 9812345670", "+91-9812345670", "09812345670",
@@ -27,8 +27,8 @@ def test_emails_and_page_deduplication():
         ("project.manager@example.in", 1), ("project.manager@example.in", 2)]
 
 
-def test_masked_match():
-    assert matches_masked("+919812346498", "xxxxxx6498")
-    assert not matches_masked("+919812346499", "xxxxxx6498")
-    assert not matches_masked("+919812346498", None)
+def test_dummy_and_invalid_normalisation():
     assert normalise_mobile("9999999999") is None
+    assert normalise_mobile("1234567890") is None
+    assert normalise_email("logo.png") is None
+    assert normalise_email("bad..mail@example.com") is None

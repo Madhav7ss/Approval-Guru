@@ -4,6 +4,7 @@ Observed behaviour: 'Preview' sends a public GET to dms/okm/downloadDocument, wr
 in a blob: URL and shows it in an <iframe> inside an ng-bootstrap modal. So we click Preview,
 read that one response, and close the modal.
 """
+import asyncio
 import logging
 from pathlib import Path
 
@@ -16,6 +17,8 @@ log = logging.getLogger(__name__)
 
 DOWNLOAD_PATH = "dms/okm/downloadDocument"
 MODAL = "ngb-modal-window"
+TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+DOWNLOAD_MAX_RETRIES = 2
 
 
 async def open_document_preview(page: Page, entry: DocumentEntry) -> Response:
@@ -28,15 +31,29 @@ async def open_document_preview(page: Page, entry: DocumentEntry) -> Response:
 
 
 async def retrieve_pdf_content(page: Page, response: Response) -> bytes:
-    if not response.ok:
+    if response.ok:
+        try:
+            return await response.body()
+        except Exception:  # very large bodies can be evicted from the browser; request the same URL again
+            pass
+    elif response.status not in TRANSIENT_HTTP_STATUSES:
         raise DocumentRetrievalError(f"Portal returned HTTP {response.status}")
-    try:
-        return await response.body()
-    except Exception:  # very large bodies can be evicted from the browser; request the same URL again
+
+    last_status = response.status
+    for attempt in range(1, DOWNLOAD_MAX_RETRIES + 1):
+        if not response.ok or attempt > 1:
+            log.warning(
+                "Retrying PDF download (attempt %s/%s) after HTTP %s",
+                attempt, DOWNLOAD_MAX_RETRIES, last_status,
+            )
+            await asyncio.sleep(1.5 * attempt)
         retry = await page.context.request.get(response.url, timeout=180000)
-        if not retry.ok:
-            raise DocumentRetrievalError(f"Portal returned HTTP {retry.status}")
-        return await retry.body()
+        if retry.ok:
+            return await retry.body()
+        last_status = retry.status
+        if last_status not in TRANSIENT_HTTP_STATUSES:
+            break
+    raise DocumentRetrievalError(f"Portal returned HTTP {last_status}")
 
 
 async def close_preview(page: Page) -> None:

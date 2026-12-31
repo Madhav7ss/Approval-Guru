@@ -2,8 +2,8 @@ from app.services.contact_association_service import CafIdentity, associate
 from app.services.contact_extraction_service import extract_contacts, find_in_text
 from app.services.pdf_extraction_service import PageText, parse_table
 
-CAF = CafIdentity("Mr. Thirumurugan Ramalingam", "Director", "sim@acmewires.in", "xxxxxx6498",
-                  "acme wires (india) private limited", "sim@acmewires.in", "xxxxxx6498")
+CAF = CafIdentity("Mr. Thirumurugan Ramalingam", "Director", "sim@acmewires.in",
+                  "acme wires (india) private limited", "sim@acmewires.in")
 
 
 def links(text):
@@ -38,10 +38,10 @@ def test_paragraph_break_blocks_association():
     assert link.category == "Unknown Association"
 
 
-def test_masked_digits_alone_are_only_medium():
+def test_number_without_name_is_not_matched_by_suffix():
     [link] = links("Call 9812346498")
     assert (link.category, link.level, link.verification) == (
-        "Applicant Contact", "Medium", "partial_caf_match")
+        "Unknown Association", "Low", "unverified")
 
 
 def test_consultant():

@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,6 +10,8 @@ from app.schemas.applicant import ApplicantOut
 from app.schemas.contact import ContactOut
 from app.schemas.document import DocumentOut
 from app.schemas.proposal import ProposalDetail, ProposalOut
+
+ValidityFilter = Literal["valid", "needs_review", "unverified_no_seal", "irrelevant"]
 
 router = APIRouter(prefix="/api/proposals", tags=["proposals"])
 
@@ -48,6 +52,15 @@ async def get_documents(proposal_id: int, session: AsyncSession = Depends(get_se
 
 
 @router.get("/{proposal_id}/contacts", response_model=list[ContactOut])
-async def get_contacts(proposal_id: int, limit: int = Query(500, ge=1, le=2000),
+async def get_contacts(proposal_id: int,
+                       validity_status: ValidityFilter | None = None,
+                       sealed_only: bool = False,
+                       limit: int = Query(500, ge=1, le=2000),
                        session: AsyncSession = Depends(get_session)):
-    return await contact_repository.search(session, proposal_id=proposal_id, limit=limit)
+    return await contact_repository.search(
+        session,
+        proposal_id=proposal_id,
+        validity_status=validity_status,
+        sealed_only=sealed_only,
+        limit=limit,
+    )

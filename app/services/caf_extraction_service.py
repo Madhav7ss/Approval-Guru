@@ -4,7 +4,7 @@ Only text rendered on the page is read. The portal masks mobile numbers there, a
 them masked (we do not read the unmasked values from the page's background responses).
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from playwright.async_api import Page
 
@@ -22,20 +22,55 @@ _ROWS_JS = """() => [...document.querySelectorAll('h4, h6, tr')]
       : {heading: e.innerText.trim()})"""
 
 
+_ALLOWLISTED_PERSON_KEYS = (
+    "name",
+    "designation",
+    "role",
+    "organisation",
+    "email",
+    "address",
+    "source_section",
+)
+
+
+def _lookup(source: dict[str, str], *keys: str, contains: str | None = None) -> str | None:
+    for key in keys:
+        if source.get(key):
+            return source[key]
+    if contains:
+        for key, value in source.items():
+            if contains in key and value:
+                return value
+    return None
+
+
 @dataclass
 class CafData:
     proposal: dict
     organisation: dict
     applicant: dict
+    # Extra explicitly allowlisted non-phone CAF fields (never sent raw, never contains mobiles).
+    allowlisted_context: dict = field(default_factory=dict)
+    allowlisted_people: list[dict] = field(default_factory=list)
 
 
 def parse_caf_rows(items: list[dict]) -> CafData:
     proposal, organisation, applicant, header = {}, {}, {}, {}
+    additional_people: list[dict] = []
+    current_person: dict | None = None
     section = ""
+    current_heading = ""
     location_columns: list[str] = []
     for item in items:
         if "heading" in item:
-            heading = item["heading"].lower()
+            current_heading = clean(item["heading"]) or ""
+            heading = current_heading.lower()
+            if "registered address" in heading or "correspondence address" in heading:
+                # Sub-headings belong to the active organisation/applicant/person block.
+                continue
+            if current_person:
+                additional_people.append(current_person)
+                current_person = None
             if "person making application" in heading:
                 section = "applicant"
             elif "making application" in heading:
@@ -44,6 +79,14 @@ def parse_caf_rows(items: list[dict]) -> CafData:
                 section = "location"
             elif "project location" in heading or "details of project" in heading:
                 section = "project"
+            elif any(k in heading for k in (
+                "director", "trustee", "partner", "authorised signatory", "authorized signatory",
+                "contact person", "key person",
+            )):
+                section = "extra_person"
+                current_person = {"source_section": current_heading}
+            elif section == "extra_person":
+                section = "other"
             continue
         cells = item["cells"]
         if section == "location":
@@ -56,23 +99,88 @@ def parse_caf_rows(items: list[dict]) -> CafData:
             label, value = label.rstrip(": ").strip().lower(), clean(value)
             if not label or value is None:
                 continue
+            if section == "extra_person" and current_person is not None:
+                if label in ("name", "person name"):
+                    current_person.setdefault("name", value)
+                elif label in ("designation", "role"):
+                    current_person.setdefault(label, value)
+                elif label in ("organisation", "organization", "company"):
+                    current_person.setdefault("organisation", value)
+                elif label in ("e-mail address", "email", "e-mail"):
+                    current_person.setdefault("email", value)
+                elif label == "address":
+                    current_person.setdefault("address", value)
+                continue
+            if section == "other":
+                continue
             target = {"applicant": applicant, "organisation": organisation}.get(section, header)
             target.setdefault(label, value)
+
+    if current_person:
+        additional_people.append(current_person)
 
     def address(source: dict) -> str | None:
         parts = [source.get(k) for k in ("address", "village /town / city", "district", "state", "pin code")]
         return ", ".join(p for p in parts if p) or None
 
-    name_key = next((k for k in organisation if k.startswith("name of the company")), "")
+    name_key = next((k for k in organisation if "name of the company" in k), "")
     proposal.update(
-        proposal_number=header.get("proposal no") or header.get("proposal number"),
-        single_window_number=header.get("single window number") or header.get("single window no"),
-        project_name=header.get("name of the project") or header.get("project name"),
+        proposal_number=_lookup(header, "proposal no", "proposal number"),
+        single_window_number=_lookup(
+            header,
+            "single window number",
+            "single window no",
+            "1.4. project id (single window number)",
+            "project id (single window number)",
+            contains="single window number",
+        ),
+        project_name=_lookup(
+            header,
+            "name of the project",
+            "project name",
+            "1.1. name of the project",
+            contains="name of the project",
+        ),
         sector=header.get("sector"),
         state=header.get("state") or organisation.get("state"),
         submission_date=header.get("submission date"),
     )
     proposal.setdefault("district", organisation.get("district"))
+
+    org_legal_status = _lookup(
+        organisation,
+        "2.1. legal status of the company/organization/user agency",
+        "legal status of the company/organization/user agency",
+        "legal status",
+        contains="legal status",
+    )
+    extra_proposal = {
+        k: v for k, v in {
+            "project_description": _lookup(
+                header,
+                "1.5. description of project",
+                "description of project",
+                contains="description of project",
+            ),
+            "project_category": _lookup(header, "project category"),
+            "proposal_for": _lookup(
+                header,
+                "proposal for",
+                "1.2. project proposal for",
+                "project proposal for",
+            ),
+        }.items() if v
+    }
+    extra_org = {"legal_status": org_legal_status} if org_legal_status else {}
+    allowlisted_context = {
+        k: v for k, v in {"proposal": extra_proposal, "organisation": extra_org}.items() if v
+    }
+    allowlisted_people = [
+        {k: person[k] for k in _ALLOWLISTED_PERSON_KEYS if person.get(k)}
+        for person in additional_people
+        if person.get("name")
+    ]
+
     return CafData(
         proposal={k: v for k, v in proposal.items() if v},
         organisation={
@@ -84,6 +192,8 @@ def parse_caf_rows(items: list[dict]) -> CafData:
             "applicant_name": applicant.get("name"), "designation": applicant.get("designation"),
             "mobile_number": applicant.get("mobile number"), "email": applicant.get("e-mail address"),
             "address": address(applicant)},
+        allowlisted_context=allowlisted_context,
+        allowlisted_people=allowlisted_people,
     )
 
 
