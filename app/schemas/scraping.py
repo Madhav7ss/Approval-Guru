@@ -20,7 +20,9 @@ class SearchFilters(BaseModel):
 
 class StartScrapingRequest(BaseModel):
     filters: SearchFilters = Field(default_factory=SearchFilters)
-    max_proposals: int = Field(5, ge=0, description="0 means all results")
+    max_proposals: int | None = Field(
+        None, ge=0, description="Number of proposals to process; omit, null, or 0 means all results"
+    )
     auto_continue: bool = Field(True, description="False: wait for POST /continue after CAPTCHA")
     refresh: bool = Field(False, description="Re-process proposals already completed")
 

@@ -6,48 +6,22 @@
 """
 import argparse
 import asyncio
-import csv
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import select  # noqa: E402
-
-from app.core.config import get_settings  # noqa: E402
 from app.core.logging import setup_logging  # noqa: E402
 from app.database.connection import SessionLocal, engine  # noqa: E402
-from app.models import ExtractedContact, Proposal, ScrapingJob  # noqa: E402
+from app.models import ScrapingJob  # noqa: E402
 from app.schemas.scraping import SearchFilters, StartScrapingRequest  # noqa: E402
-from app.services import pipeline_service  # noqa: E402
-
-
-def csv_safe(value):
-    """Stop spreadsheet programs from running text taken from documents as a formula."""
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
-        return "'" + value
-    return value
+from app.services import export_service, pipeline_service  # noqa: E402
+from app.services.export_service import csv_safe  # noqa: E402,F401
 
 
 async def export() -> None:
-    path = get_settings().data_dir / "export" / "contacts.csv"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    async with SessionLocal() as session:
-        rows = (await session.execute(select(Proposal, ExtractedContact).join(
-            ExtractedContact, ExtractedContact.proposal_id == Proposal.id)
-            .order_by(Proposal.id, ExtractedContact.normalised_value))).unique().all()
-    with path.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["proposal_number", "single_window_number", "company", "contact_type", "contact", "category",
-                         "confidence", "person", "designation", "document", "page", "reason", "evidence"])
-        for proposal, c in rows:
-            a = c.association
-            writer.writerow([csv_safe(v) for v in (
-                proposal.proposal_number, proposal.single_window_number, proposal.organisation_name, c.contact_type,
-                c.normalised_value, a.association_category, a.confidence_level,
-                a.associated_person_name, a.associated_designation, c.document.document_name,
-                c.page_number, a.evidence_description, a.evidence_text)])
-    print(f"{len(rows)} rows written to {path}")
+    count, path = await export_service.export_contacts_csv(sessions=SessionLocal)
+    print(f"{count} rows written to {path}")
 
 
 async def run(args: argparse.Namespace) -> None:

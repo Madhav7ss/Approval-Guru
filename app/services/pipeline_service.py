@@ -14,8 +14,8 @@ from app.models import ScrapingJob
 from app.repositories import (applicant_repository, contact_repository, document_repository,
                               proposal_repository)
 from app.schemas.scraping import StartScrapingRequest
-from app.services import (caf_extraction_service, part_b_extraction_service, pdf_preview_service,
-                          proposal_service, search_service)
+from app.services import (caf_extraction_service, export_service, part_b_extraction_service,
+                          pdf_preview_service, proposal_service, search_service)
 from app.services.contact_association_service import CafIdentity, associate
 from app.services.contact_extraction_service import extract_contacts
 from app.services.image_ocr_service import image_to_text
@@ -25,6 +25,16 @@ from app.utils.image_files import save_data_uri
 
 log = logging.getLogger(__name__)
 Sessions = async_sessionmaker[AsyncSession]
+
+PRIORITY_LETTER_KEYWORDS = ("undertaking", "declaration", "covering letter", "cover letter")
+
+
+def is_priority_letter(entry: part_b_extraction_service.DocumentEntry) -> bool:
+    """True for Undertaking, Declaration, or Covering Letter PDFs (for any proposal)."""
+    if entry.document_type != "pdf":
+        return False
+    combined = f"{entry.document_name or ''} {entry.file_name or ''} {entry.description or ''}".lower()
+    return any(keyword in combined for keyword in PRIORITY_LETTER_KEYWORDS)
 
 
 def portal_id_from_url(url: str) -> str:
@@ -66,17 +76,20 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
     identity = identity_from(caf)
     folder = get_settings().data_dir / "documents" / portal_id
     failures = 0
-    for entry in await part_b_extraction_service.discover_documents(page):
+
+    async def _process_entry(entry: part_b_extraction_service.DocumentEntry) -> bool:
+        """Process one Part B document. Returns True if at least one mobile number was found."""
+        nonlocal failures
         async with sessions() as session, session.begin():
             document = await document_repository.get_or_create(
                 session, proposal_id, entry.section, entry.document_name, entry.file_name)
             document.document_type, document.description = entry.document_type, entry.description
             if document.extraction_status == "extracted":
-                continue
+                return False
             document_id = document.id
             if entry.document_type != "pdf":
                 document.extraction_status = "skipped_not_pdf"
-                continue
+                return False
 
         status, error, pages, source_url, path = "extracted", None, None, None, None
         contacts = []
@@ -106,6 +119,29 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
             document.file_path = str(path) if path else None
             await contact_repository.replace_for_document(session, proposal_id, document.id, contacts)
         await page.wait_for_timeout(int(get_settings().request_delay_seconds * 1000))
+        return any(c.contact_type == "mobile" for c, _ in contacts)
+
+    all_entries = await part_b_extraction_service.discover_documents(page)
+    priority_entries = [entry for entry in all_entries if is_priority_letter(entry)]
+    other_entries = [entry for entry in all_entries if not is_priority_letter(entry)]
+
+    found_mobile_in_priority = False
+    if priority_entries:
+        log.info("Checking %s priority letter(s) first (Undertaking / Declaration / Covering Letter)",
+                 len(priority_entries))
+        for entry in priority_entries:
+            if await _process_entry(entry):
+                found_mobile_in_priority = True
+
+    if found_mobile_in_priority:
+        log.info("Proposal %s: mobile number found in priority letter(s); skipping %s other document(s)",
+                 proposal_id, len(other_entries))
+    else:
+        if priority_entries:
+            log.info("Proposal %s: no mobile number found in priority letter(s); checking %s other document(s)",
+                     proposal_id, len(other_entries))
+        for entry in other_entries:
+            await _process_entry(entry)
 
     async with sessions() as session, session.begin():
         proposal = await proposal_repository.find(session, portal_id)
@@ -188,6 +224,11 @@ async def run_search_job(job_id: int, request: StartScrapingRequest,
                     await page.wait_for_timeout(int(get_settings().request_delay_seconds * 1000))
                 await _update_job(sessions, job_id, processed_proposals=processed,
                                   failed_proposals=failed)
+        try:
+            count, path = await export_service.export_contacts_csv(sessions=sessions)
+            log.info("CSV export complete: %s row(s) written to %s", count, path)
+        except Exception:
+            log.exception("CSV export failed after job %s completed", job_id)
         await _update_job(sessions, job_id, job_status="completed", completed_at=datetime.now(UTC))
     except asyncio.CancelledError:
         await _update_job(sessions, job_id, job_status="cancelled", completed_at=datetime.now(UTC))
