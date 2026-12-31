@@ -72,10 +72,10 @@ def is_priority_contact_letter(
     return any(kw in combined for kw in _PRIORITY_LETTER_KEYWORDS)
 
 
-async def has_verified_mobile_and_email(
+async def verified_contact_types(
     sessions: async_sessionmaker[AsyncSession], proposal_id: int
-) -> bool:
-    """Return True when the proposal already has at least one `valid` mobile AND `valid` email."""
+) -> set[str]:
+    """Return set of contact types (`'mobile'`, `'email'`) with at least one `valid` row."""
     async with sessions() as session:
         rows = (
             await session.execute(
@@ -91,7 +91,14 @@ async def has_verified_mobile_and_email(
                 .distinct()
             )
         ).scalars().all()
-    found = set(rows)
+    return set(rows)
+
+
+async def has_verified_mobile_and_email(
+    sessions: async_sessionmaker[AsyncSession], proposal_id: int
+) -> bool:
+    """Return True when the proposal already has at least one `valid` mobile AND `valid` email."""
+    found = await verified_contact_types(sessions, proposal_id)
     return "mobile" in found and "email" in found
 
 
@@ -1008,6 +1015,7 @@ async def analyze_proposal(
     refresh: bool = False,
     max_budget_usd: float | None = None,
     only_priority_letters: bool = False,
+    target_document_ids: set[int] | None = None,
 ) -> ProposalAnalysisReport:
     """Run full offline LLM analysis on already-downloaded PDFs (requires migration `0003`)."""
     eff_settings = _effective_settings(settings, max_budget_usd)
@@ -1103,6 +1111,8 @@ async def analyze_proposal(
     # then Tier 1 -> Tier 2 -> Tier 3.
     triaged_queue: list[tuple[int, int, ProposalDocument, DocumentTriageResult | None, str | None]] = []
     for doc in proposal.documents:
+        if target_document_ids is not None and doc.id not in target_document_ids:
+            continue
         if only_priority_letters and not is_priority_contact_letter(
             doc.document_name, doc.file_name, doc.description
         ):
@@ -1545,15 +1555,16 @@ async def analyze_proposal(
         if budget_stopped
         else ("partial_error" if has_doc_errors else "completed")
     )
-    async with sessions() as session, session.begin():
-        await proposal_repository.set_processing_status(
-            session,
-            proposal_id,
-            final_status,
-            error_message="LLM budget cap reached; raise cap and re-run to resume"
-            if budget_stopped
-            else None,
-        )
+    if target_document_ids is None or budget_stopped:
+        async with sessions() as session, session.begin():
+            await proposal_repository.set_processing_status(
+                session,
+                proposal_id,
+                final_status,
+                error_message="LLM budget cap reached; raise cap and re-run to resume"
+                if budget_stopped
+                else None,
+            )
     report.processing_status = final_status
     await _populate_report_metrics(sessions, report)
     return report

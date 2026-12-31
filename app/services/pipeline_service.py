@@ -15,7 +15,7 @@ from app.repositories import (applicant_repository, contact_repository, document
                               proposal_repository)
 from app.schemas.scraping import StartScrapingRequest
 from app.services import (caf_extraction_service, export_service, offline_analysis_service,
-                          part_b_extraction_service, pdf_preview_service,
+                          page_triage_service, part_b_extraction_service, pdf_preview_service,
                           proposal_service, search_service)
 from app.services.contact_association_service import CafIdentity, associate
 from app.services.contact_extraction_service import extract_contacts
@@ -77,18 +77,18 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
 
     all_entries = await part_b_extraction_service.discover_documents(page)
 
-    async def _download_and_save_entry(entry) -> str:
+    async def _download_and_save_entry(entry) -> int | None:
         nonlocal failures
         async with sessions() as session, session.begin():
             document = await document_repository.get_or_create(
                 session, proposal_id, entry.section, entry.document_name, entry.file_name)
             document.document_type, document.description = entry.document_type, entry.description
             if document.extraction_status == "extracted":
-                return "already_extracted"
+                return None
             document_id = document.id
             if entry.document_type != "pdf":
                 document.extraction_status = "skipped_not_pdf"
-                return "skipped_not_pdf"
+                return None
 
         status, error, pages, source_url, path = (
             ("downloaded" if use_llm else "extracted"), None, None, None, None
@@ -126,7 +126,7 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
                     session, proposal_id, document.id, contacts
                 )
         await page.wait_for_timeout(int(settings.request_delay_seconds * 1000))
-        return status
+        return document_id if status == "downloaded" and path is not None else None
 
     if use_llm:
         priority_entries = [
@@ -137,6 +137,15 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
             )
         ]
         other_entries = [e for e in all_entries if e not in priority_entries]
+        # Order remaining PDFs Tier 1 -> Tier 2 -> Tier 3 (non-PDFs skipped cleanly).
+        other_entries.sort(
+            key=lambda e: (
+                page_triage_service.classify_document_tier(e.document_name, e.file_name)
+                if e.document_type == "pdf"
+                else 99,
+                e.index,
+            )
+        )
 
         # Step 1: Check Undertaking / Covering Letter FIRST before downloading any other PDF.
         if priority_entries:
@@ -147,12 +156,10 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
             priority_report = await offline_analysis_service.analyze_proposal(
                 sessions, proposal_id, settings=settings, only_priority_letters=True
             )
-            if (
-                settings.stop_when_mobile_and_email_found
-                and await offline_analysis_service.has_verified_mobile_and_email(
-                    sessions, proposal_id
-                )
-            ):
+            found_types = await offline_analysis_service.verified_contact_types(
+                sessions, proposal_id
+            )
+            if settings.stop_when_mobile_and_email_found and {"mobile", "email"} <= found_types:
                 log.info(
                     "Proposal %s: valid mobile & email found in priority letter(s); "
                     "skipping %s remaining document(s)",
@@ -169,26 +176,107 @@ async def process_proposal(browser: PortalBrowser, page: Page, sessions: Session
                 return proposal_id
             if priority_report.processing_status == "budget_exceeded":
                 return proposal_id
+            if found_types:
+                missing = "email" if "mobile" in found_types else "mobile"
+                log.info(
+                    "Proposal %s: found valid %s in priority letter(s); "
+                    "pipelining remaining docs to find valid %s",
+                    proposal_id, ", ".join(sorted(found_types)), missing,
+                )
 
-        # Step 2: Only if valid mobile + email were NOT both found, download & analyze remaining docs.
-        for entry in other_entries:
-            await _download_and_save_entry(entry)
+        # Step 2: Pipelined background download (max 2 queued) + sequential LLM analysis.
+        # Stops downloading AND stops calling the LLM the instant valid mobile + email exist
+        # (or when budget_exceeded is hit).
+        queue: asyncio.Queue[int | None] = asyncio.Queue(maxsize=2)
+        stop_event = asyncio.Event()
+        budget_exceeded = False
+        had_analysis_error = False
 
-        report = await offline_analysis_service.analyze_proposal(
-            sessions, proposal_id, settings=settings
-        )
-        if report.processing_status == "budget_exceeded":
+        async def _put_unless_stopped(item: int | None) -> bool:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(queue.put(item), timeout=0.2)
+                    return True
+                except TimeoutError:
+                    continue
+            return False
+
+        async def _downloader() -> None:
+            try:
+                for entry in other_entries:
+                    if stop_event.is_set():
+                        log.info("Proposal %s: stop requested; skipping remaining downloads", proposal_id)
+                        break
+                    doc_id = await _download_and_save_entry(entry)
+                    if doc_id is not None:
+                        if not await _put_unless_stopped(doc_id):
+                            break
+            finally:
+                # Always wake the analyzer with a sentinel if it is still waiting.
+                while True:
+                    try:
+                        queue.put_nowait(None)
+                        break
+                    except asyncio.QueueFull:
+                        if stop_event.is_set():
+                            break
+                        await asyncio.sleep(0.1)
+
+        async def _analyzer() -> None:
+            nonlocal budget_exceeded, had_analysis_error
+            try:
+                while True:
+                    doc_id = await queue.get()
+                    if doc_id is None:
+                        break
+                    if stop_event.is_set():
+                        continue
+                    doc_report = await offline_analysis_service.analyze_proposal(
+                        sessions,
+                        proposal_id,
+                        settings=settings,
+                        target_document_ids={doc_id},
+                    )
+                    if doc_report.processing_status == "budget_exceeded":
+                        budget_exceeded = True
+                        stop_event.set()
+                        break
+                    if doc_report.failed_docs or doc_report.partial_error_docs:
+                        had_analysis_error = True
+                    if (
+                        settings.stop_when_mobile_and_email_found
+                        and await offline_analysis_service.has_verified_mobile_and_email(
+                            sessions, proposal_id
+                        )
+                    ):
+                        log.info(
+                            "Proposal %s: valid mobile & email now found (doc %s); "
+                            "stopping further downloads and LLM calls",
+                            proposal_id, doc_id,
+                        )
+                        stop_event.set()
+                        break
+            finally:
+                stop_event.set()
+
+        await asyncio.gather(_downloader(), _analyzer())
+
+        if budget_exceeded:
             return proposal_id
+        found_all = await offline_analysis_service.has_verified_mobile_and_email(
+            sessions, proposal_id
+        )
         async with sessions() as session, session.begin():
             docs = await document_repository.list_for_proposal(session, proposal_id)
             for doc in docs:
                 if doc.extraction_status == "downloaded" and doc.llm_extraction_status == "analyzed":
                     doc.extraction_status = "extracted"
             proposal = await proposal_repository.find(session, portal_id)
-            if proposal is not None and not failures and report.processing_status == "completed":
-                proposal.processing_status = "completed"
-            elif proposal is not None and failures:
-                proposal.processing_status = "completed_with_errors"
+            if proposal is not None:
+                if found_all or (not failures and not had_analysis_error):
+                    proposal.processing_status = "completed"
+                else:
+                    proposal.processing_status = "completed_with_errors"
         return proposal_id
 
     for entry in all_entries:
